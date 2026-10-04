@@ -705,6 +705,28 @@ class WindowMonitor(QThread):
                 self.msleep(500)
 
 
+def bilibili_player_title():
+    """B 站客户端换视频后不会更新报给 Windows 的标题（一直是第一个视频的），播放窗口的标题倒是准的。
+    主界面、个人空间这类页面标题以 bilibili 结尾，要跳过；找不到播放窗口（已关掉）就返回 None"""
+    found = []
+
+    def cb(h, _):
+        if found or not win32gui.IsWindowVisible(h) or win32gui.GetClassName(h) != "Chrome_WidgetWin_1":
+            return
+        title = win32gui.GetWindowText(h).strip()
+        if not title or title.lower().endswith("bilibili"):
+            return
+        exe = os.path.basename(pid_path(win32process.GetWindowThreadProcessId(h)[1])).lower()
+        if "哔哩哔哩" in exe or "bilibili" in exe:
+            found.append(title)
+
+    try:
+        win32gui.EnumWindows(cb, None)
+    except Exception:
+        pass
+    return found[0] if found else None
+
+
 class MediaWatcher(QThread):
     """后台每秒读一次“正在播放”（网易云、QQ 音乐、B 站、浏览器…都会报给 Windows），有变化才通知"""
     changed = Signal(object)     # None 或 {app, title, artist, playing, thumb(bytes|None)}
@@ -748,6 +770,10 @@ class MediaWatcher(QThread):
         title = (props.title or "").strip()
         if not title:
             return None
+        if "bilibili" in (s.source_app_user_model_id or "").lower():
+            title = bilibili_player_title()   # 关掉播放窗口后 B 站仍报“暂停”，这时就当没在播放
+            if not title:
+                return None
         artist = (props.artist or "").strip()
         key = (s.source_app_user_model_id, title, artist)
         if key != self._thumb_key:          # 换歌了才重新读封面
