@@ -23,6 +23,7 @@
 import os
 import sys
 import json
+import atexit
 import gc
 import re
 import math
@@ -66,7 +67,7 @@ except Exception:
     HAVE_MEDIA = False
 
 APP_NAME = "楠木 Dock"
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.7.0"
 INSTANCE_KEY = "NanmuDock_SingleInstance"
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(APP_DIR, "dock_config.json")
@@ -109,6 +110,8 @@ DEFAULT_CONFIG = {
     "show_volume": True,      # 音量按钮
     "show_tray_button": True,  # 托盘按钮（隐藏任务栏时才显示）
     "auto_hide": False,
+    "display_mode": "always",
+    "animation_mode": "screen",
     "hide_on_fullscreen": True,
     "show_running": True,     # 显示没固定的正在运行的程序
     "window_preview": "multi",  # 鼠标停在图标上时预览窗口：off / multi（多个窗口时）/ all
@@ -145,13 +148,32 @@ def log_error(text):
         pass
 
 
+_shell_owner = None
+
+
 def _excepthook(tp, val, tb):
     # pythonw 下没有控制台，未捕获异常写进日志，避免“静默卡死”
     log_error("".join(traceback.format_exception(tp, val, tb)))
+    if _shell_owner is not None and threading.current_thread() is threading.main_thread():
+        _shell_owner.emergency_restore()
     sys.__excepthook__(tp, val, tb)
 
 
 sys.excepthook = _excepthook
+
+
+def physical_cursor(widget=None, event=None):
+    """Win32 物理坐标。安全桌面上可能读不到，点击时可用客户区坐标还原。"""
+    try:
+        return win32api.GetCursorPos()
+    except Exception:
+        if event is not None and widget is not None:
+            try:
+                p, dpr = event.position(), widget.devicePixelRatioF()
+                return win32gui.ClientToScreen(int(widget.winId()), (round(p.x()*dpr), round(p.y()*dpr)))
+            except Exception:
+                pass
+        return None
 
 
 # ---------------------------------------------------------------- 快捷方式 / 图标
@@ -536,6 +558,64 @@ def is_cloaked(hwnd):
     return v.value != 0
 
 
+def visible_bounds(hwnd):
+    """DWM 可见边框，不把透明缩放边缘算作遮挡。"""
+    rect = wintypes.RECT()
+    if dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+        return rect.left, rect.top, rect.right, rect.bottom
+    return win32gui.GetWindowRect(hwnd)
+
+
+def app_window(hwnd):
+    if not hwnd or not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+        return False
+    ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    return (not ex & (win32con.WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+            and win32gui.GetClassName(hwnd) not in SKIP_CLASSES
+            and win32process.GetWindowThreadProcessId(hwnd)[1] != os.getpid()
+            and not is_cloaked(hwnd))
+
+
+def overlaps_bar(hwnd, bar):
+    try:
+        if not app_window(hwnd):
+            return False
+        l, t, r, b = visible_bounds(hwnd)
+        x, y, right, bottom = bar
+        return min(r, right) > max(l, x) and min(b, bottom) > max(t, y)
+    except Exception:
+        return False  # 两次枚举之间窗口已经关闭
+
+
+def fullscreen_window(hwnd, dock_hwnd):
+    if not app_window(hwnd):
+        return False
+    mon = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+    if mon != win32api.MonitorFromWindow(dock_hwnd, win32con.MONITOR_DEFAULTTONEAREST):
+        return False
+    ml, mt, mr, mb = win32api.GetMonitorInfo(mon)["Monitor"]
+    l, t, r, b = visible_bounds(hwnd)
+    if l > ml or t > mt or r < mr or b < mb:
+        return False
+    state = ctypes.c_int()
+    if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value == 3:
+        return True  # QUNS_RUNNING_D3D_FULL_SCREEN，仍要求同屏且覆盖屏幕
+    style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+    if user32.IsZoomed(wintypes.HWND(hwnd)) or style & win32con.WS_CAPTION == win32con.WS_CAPTION:
+        return False
+    # 无边框视频、浏览器 F11 等也要覆盖整个客户区
+    x, y = win32gui.ClientToScreen(hwnd, (0, 0))
+    _, _, w, h = win32gui.GetClientRect(hwnd)
+    return x <= ml and y <= mt and x + w >= mr and y + h >= mb
+
+
+def animation_interval(mode, hz):
+    if not math.isfinite(hz) or hz < 1:
+        hz = 60
+    limit = {"eco": 30, "smooth": 60}.get(mode, 240)
+    return round(1000 / min(limit, max(24, hz)))
+
+
 def uwp_real_pid(hwnd, host_pid):
     """UWP 应用的窗口属于 ApplicationFrameHost，真正的进程在子窗口里"""
     found = []
@@ -645,12 +725,32 @@ def minimize_window(hwnd):
     win32gui.PostMessage(hwnd, win32con.WM_SYSCOMMAND, win32con.SC_MINIMIZE, 0)
 
 
+def pull_back_offscreen(hwnd):
+    """有些程序（如 Chrome）会把正常位置记成最小化时的 (-32000, -32000)，还原后窗口在屏幕外，看起来就是点不开。
+    窗口不在任何屏幕上时，挪回主屏中间"""
+    if win32gui.IsIconic(hwnd):
+        return
+    rect = win32gui.GetWindowRect(hwnd)
+    try:
+        if win32api.MonitorFromRect(rect, win32con.MONITOR_DEFAULTTONULL):
+            return
+    except Exception:
+        pass
+    work = win32api.GetMonitorInfo(win32api.MonitorFromPoint((0, 0), win32con.MONITOR_DEFAULTTOPRIMARY))["Work"]
+    ww, wh = work[2] - work[0], work[3] - work[1]
+    w = min(max(rect[2] - rect[0], ww * 3 // 4), ww)
+    h = min(max(rect[3] - rect[1], wh * 4 // 5), wh)
+    win32gui.SetWindowPos(hwnd, 0, work[0] + (ww - w) // 2, work[1] + (wh - h) // 2, w, h,
+                          win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
+
+
 def focus_window(hwnd):
     try:
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
             if win32gui.IsIconic(hwnd):     # 不理 ShowWindow 的程序，改发“还原按钮”的系统命令
                 win32gui.PostMessage(hwnd, win32con.WM_SYSCOMMAND, win32con.SC_RESTORE, 0)
+        pull_back_offscreen(hwnd)
         win32gui.SetForegroundWindow(hwnd)
     except Exception:
         # 前台锁定时，模拟一次 Alt 解锁再试
@@ -734,33 +834,58 @@ class MediaWatcher(QThread):
     def __init__(self):
         super().__init__()
         self.loop = None
+        self._task = None
         self.mgr = None
         self._stop = False
         self._last = None
         self._thumb_key = self._thumb = None
 
     def run(self):
-        self.loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.loop)
         try:
-            self.loop.run_until_complete(self.main())
+            asyncio.run(self.main())  # 取消剩余控制命令、回收事件循环
+        except asyncio.CancelledError:
+            pass
         except Exception as e:
             log_error("读取正在播放失败: %r" % e)
+        finally:
+            self.loop = self._task = self.mgr = None
 
     async def main(self):
-        self.mgr = await MediaManager.request_async()
+        self.loop = asyncio.get_running_loop()
+        self._task = asyncio.current_task()
+        delay, failures = 1, 0
         while not self._stop:
+            if self.mgr is None:
+                try:
+                    self.mgr = await asyncio.wait_for(self.request_manager(), 10)
+                except Exception as e:
+                    log_error("媒体初始化失败，%ds 后重试: %r" % (delay, e))
+                    await asyncio.sleep(delay)
+                    delay = min(60, delay * 2)
+                    continue
             try:
-                info = await self.read()
-            except Exception:
+                info = await asyncio.wait_for(self.read(), 10)
+                delay, failures = 1, 0
+            except Exception as e:
+                failures += 1
+                if failures < 3:
+                    await asyncio.sleep(1)
+                    continue
+                log_error("媒体连续读取失败，%ds 后重连: %r" % (delay, e))
+                self.mgr = self._thumb_key = self._thumb = None
+                failures = 0
                 info = None
             if info != self._last:
                 self._last = info
                 self.changed.emit(info)
-            for _ in range(10):
-                if self._stop:
-                    return
-                await asyncio.sleep(0.1)
+            if self.mgr is None:
+                await asyncio.sleep(delay)
+                delay = min(60, delay * 2)
+            else:
+                await asyncio.sleep(1)
+
+    async def request_manager(self):
+        return await MediaManager.request_async()
 
     async def read(self):
         s = self.mgr.get_current_session()
@@ -798,14 +923,22 @@ class MediaWatcher(QThread):
             return None
 
     def command(self, name):
-        if self.loop is not None and self.mgr is not None:
-            asyncio.run_coroutine_threadsafe(self._command(name), self.loop)
+        loop = self.loop
+        if loop is not None and not self._stop:
+            try:
+                loop.call_soon_threadsafe(self._schedule_command, name)
+            except RuntimeError:
+                pass  # 正在退出
+
+    def _schedule_command(self, name):
+        if not self._stop and self.mgr is not None:
+            asyncio.create_task(self._command(name))
 
     async def _command(self, name):
-        s = self.mgr.get_current_session()
-        if s is None:
-            return
         try:
+            s = self.mgr.get_current_session()
+            if s is None:
+                return
             if name == "toggle":
                 await s.try_toggle_play_pause_async()
             elif name == "next":
@@ -819,10 +952,29 @@ class MediaWatcher(QThread):
 
     def stop(self):
         self._stop = True
-        self.wait(2000)
+        loop, task = self.loop, self._task
+        if loop and task:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
+        self.wait()
 
 
 # ---------------------------------------------------------------- 隐藏任务栏 / 桌面图标
+
+TASKBAR_CREATED = user32.RegisterWindowMessageW("TaskbarCreated")
+
+
+def explorer_identity():
+    try:
+        hwnd = explorer_tray()
+        if hwnd:
+            return hwnd, win32process.GetWindowThreadProcessId(hwnd)[1]
+    except Exception:
+        pass  # Explorer 正在切换，交给下一轮检查
+    return None
+
 
 def explorer_tray():
     """系统（explorer）真正的任务栏窗口。顶部托盘栏开着时 Dock 自己也有一个同名窗口，要跳过它"""
@@ -953,7 +1105,14 @@ class TrayHost(QObject):
                                             win32con.WS_POPUP, 0, 0, 0, 0, 0, 0, hinst, None)
         self.keep_on_top()
         # 让所有程序把托盘图标重新报一遍（explorer 重启后它们也是这样做的）
-        win32gui.PostMessage(win32con.HWND_BROADCAST, user32.RegisterWindowMessageW("TaskbarCreated"), 0, 0)
+        self.request_icons()
+
+    def request_icons(self):
+        if self.hwnd and TASKBAR_CREATED:
+            try:
+                win32gui.PostMessage(win32con.HWND_BROADCAST, TASKBAR_CREATED, 0, 0)
+            except Exception as e:
+                log_error("通知托盘刷新失败: %r" % e)
 
     def stop(self):
         if self.hwnd:
@@ -970,8 +1129,8 @@ class TrayHost(QObject):
         """系统找托盘窗口时取最上层的那个；我们的窗口要一直在系统任务栏上面，大小也跟它一样（有程序按它定位弹窗）"""
         if not self.hwnd:
             return
-        real = explorer_tray()
         try:
+            real = explorer_tray()
             l, t, r, b = win32gui.GetWindowRect(real) if real else (0, 0, 0, 0)
             win32gui.SetWindowPos(self.hwnd, win32con.HWND_TOPMOST, l, t, r - l, b - t, win32con.SWP_NOACTIVATE)
         except Exception:
@@ -1072,11 +1231,11 @@ def show_windows(hwnds, show):
 
 def restore_shell():
     """把任务栏和桌面图标恢复成正常状态"""
-    try:
-        show_windows(taskbar_windows(), True)
-        show_windows(desktop_icon_views(), True)
-    except Exception as e:
-        log_error("恢复任务栏/桌面图标失败: %r" % e)
+    for find in (taskbar_windows, desktop_icon_views):
+        try:
+            show_windows(find(), True)
+        except Exception as e:
+            log_error("恢复任务栏/桌面图标失败: %r" % e)
 
 
 # ---------------------------------------------------------------- 全局快捷键
@@ -1141,6 +1300,7 @@ HOTKEY_ACTIONS = [
     ("dock", "显示 / 隐藏 Dock", "Ctrl+Alt+H"),
     ("taskbar", "显示 / 隐藏 Windows 任务栏", ""),
     ("traybar", "展开 / 收起右上角托盘栏", ""),
+    ("emergency_restore", "紧急恢复任务栏和桌面图标", "Ctrl+Alt+Shift+F12"),
 ]
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
 _SPECIAL_VK = {Qt.Key_Space: 0x20, Qt.Key_PageUp: 0x21, Qt.Key_PageDown: 0x22, Qt.Key_End: 0x23,
@@ -1259,7 +1419,7 @@ class DockItem:
 
     def exact_pixmaps(self, w, dpr):
         """没被放大的图标尺寸固定：预先缩好图标和投影，每帧直接贴图，省掉现场平滑缩放"""
-        key = ("exact", round(w * dpr))
+        key = ("exact", round(w * dpr), dpr)
         cached = self._mips.get(key)
         if cached is None:
             px = round(w * dpr)
@@ -1270,6 +1430,26 @@ class DockItem:
             shadow.setDevicePixelRatio(dpr)
             cached = self._mips[key] = (icon, shadow)
         return cached
+
+    def raised_sprite(self, px):
+        """把放大用的图标和柔影合成同一张等比位图，一帧只做一次平滑缩放。"""
+        icon = self.pixmap_for(px)
+        n = max(icon.width(), icon.height(), 96)
+        key = ("raised", n)
+        pm = self._mips.get(key)
+        if pm is None:
+            # 按 6 的整倍数取样，使合成后的图标区刚好占整张图的 3/4。
+            n = math.ceil(n / 6) * 6
+            margin = n // 6
+            pm = QPixmap(n+2*margin, n+2*margin)
+            pm.fill(Qt.transparent)
+            q = QPainter(pm)
+            q.setRenderHint(QPainter.SmoothPixmapTransform)
+            q.drawPixmap(pm.rect(), self.shadow_pixmap())
+            q.drawPixmap(QRectF(margin, margin-n*.06, n, n), icon, QRectF(icon.rect()))
+            q.end()
+            self._mips[key] = pm
+        return pm
 
     def pixmap_for(self, px):
         size = next((s for s in self.MIP_SIZES if s >= px), self.MIP_SIZES[-1])
@@ -1717,6 +1897,13 @@ def paint_item(p, th, item, rect, base_y, running, hovered, path, ind_y, B, dpr)
         p.setBrush(g)
         p.drawEllipse(rect.center(), w * 0.78, w * 0.78)
     exact = abs(w - B) < 0.01          # 没被放大：贴预先缩好的图，不用现场缩放
+    if not exact and th["shadow"] and not th["reflection"] and p.opacity() == 1:
+        pm = item.raised_sprite(w*dpr)
+        k = w * 4 / 3
+        p.drawPixmap(QRectF(rect.x()-w/6, rect.y()-w/6+w*.06, k, k), pm, QRectF(pm.rect()))
+        if running:
+            paint_indicator(p, th, rect.center().x(), ind_y, B)
+        return
     if exact:
         icon_pm, shadow_pm = item.exact_pixmaps(w, dpr)
     if th["shadow"]:
@@ -1770,6 +1957,11 @@ def load_config():
     hotkeys.update(saved.get("hotkeys") or {})
     cfg["hotkeys"] = hotkeys
     cfg.pop("hotkey_desktop_icons", None)
+    if saved.get("display_mode") not in ("always", "auto", "smart"):
+        cfg["display_mode"] = "auto" if cfg["auto_hide"] else "always"
+    cfg["auto_hide"] = cfg["display_mode"] == "auto"
+    if cfg["animation_mode"] not in ("eco", "smooth", "screen"):
+        cfg["animation_mode"] = "screen"
     return cfg, first_run
 
 
@@ -1927,9 +2119,19 @@ class Dock(QWidget):
         self.peek_timer = QTimer(self, interval=400, timeout=self.check_peek)
         self._preview_item = None     # 鼠标正停在哪个图标上（用来决定弹哪个预览）
         self.preview_timer = QTimer(self, singleShot=True, interval=400, timeout=self.show_preview)
-        QTimer.singleShot(2000, self.preview.warm_up)
+        self.preview_warmup = QTimer(self, singleShot=True, timeout=self.preview.warm_up)
+        self.preview_warmup.start(2000)
         QTimer.singleShot(10000, trim_memory)      # 启动时加载图标等用过的内存，稳定后还回去
         self._last_dirty = QRect()    # 上一帧重画的区域（缩小时要把旧内容擦掉）
+        self._bar_cache = {}
+        self._widget_cache = {}
+        self._layout_key = None
+        self._rest_key = None
+        self._last_motion = 0.0
+        self._wave_bar = None
+        self._wave_rect = QRect()
+        self._labels = {}
+        self._pending_mouse = None
         self._open_apps = {}          # {exe: 显示名}，当前开着窗口的程序
         self._gone_since = {}         # {exe: 窗口消失的时间}，用来确认是真的关了
         self._say_queue = []
@@ -1955,6 +2157,7 @@ class Dock(QWidget):
         self.fs_hidden = False
         self.taskbar_hidden = False
         self.icons_hidden = False
+        self._shell_paused = False
         self.attention_until = 0.0    # 来消息时让自动隐藏的 Dock 冒出来一会儿
         self.taskbar_peek = False     # 点托盘按钮临时显示任务栏
         self.peek_started = self.peek_last_over = 0.0
@@ -1976,6 +2179,12 @@ class Dock(QWidget):
         self.apply_metrics()
 
         self.anim = QTimer(self, interval=16, timeout=self.tick)
+        self.anim.setTimerType(Qt.PreciseTimer)
+        self.hide_timer = QTimer(self, singleShot=True, timeout=self.kick)
+        self._window_handles = ()
+        self._blocked = False
+        self._pending_block = None
+        self.avoid_timer = QTimer(self, interval=160, timeout=self.check_obstruction)
         self._last_tick = time.monotonic()
         self.hover_check = QTimer(self, interval=120, timeout=self.check_hover)
         self.shell_timer = QTimer(self, interval=1500, timeout=self.periodic)
@@ -1997,11 +2206,18 @@ class Dock(QWidget):
 
         self.tray_host = self.tray_bar = None
         self._tray_tick = 0
+        self._explorer = explorer_identity()
+        self._shell_refresh = QTimer(self, singleShot=True, interval=350, timeout=self.refresh_explorer)
         self.apply_tray_bar()
 
         self.launch_failed.connect(lambda n, err: self.tray_message("启动失败：" + n, err))
-        screen = QGuiApplication.primaryScreen()
-        screen.availableGeometryChanged.connect(lambda _: self.relayout_window())
+        self._display_timer = QTimer(self, singleShot=True, interval=180, timeout=self.refresh_display)
+        app = QGuiApplication.instance()
+        self._screen = None
+        app.primaryScreenChanged.connect(self.schedule_display)
+        app.screenAdded.connect(self.schedule_display)
+        app.screenRemoved.connect(self.schedule_display)
+        self.bind_screen()
 
         self.apply_shell()
         failed = self.register_hotkeys()
@@ -2019,7 +2235,42 @@ class Dock(QWidget):
         # 看板娘呼吸：只刷新她那一小块，约 12 帧/秒
         self.breath_timer = QTimer(self, interval=80, timeout=self.breathe)
         self.update_breath_timer()
+        self.update_display_mode()
         QTimer.singleShot(3000, self.greet)
+
+    def schedule_display(self, *_):
+        self._display_timer.start()
+
+    def bind_screen(self):
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return False
+        if screen is not self._screen:
+            for name in ("availableGeometryChanged", "geometryChanged", "logicalDotsPerInchChanged",
+                         "physicalDotsPerInchChanged", "refreshRateChanged"):
+                if self._screen is not None:
+                    try:
+                        getattr(self._screen, name).disconnect(self.schedule_display)
+                    except (RuntimeError, TypeError):
+                        pass  # 热拔后旧 QScreen 可能已被 Qt 销毁
+                getattr(screen, name).connect(self.schedule_display)
+            self._screen = screen
+        self.update_animation_rate()
+        return True
+
+    def refresh_display(self):
+        if not self.bind_screen():
+            return
+        self.preview_timer.stop()
+        self.preview.hide()
+        self.group_popup.hide()
+        self.apply_metrics()
+        if self.tray_bar is not None:
+            self.tray_bar.relayout()
+        self.check_fullscreen()
+        self.apply_shell()
+        self.monitor.poke()
+        self.kick()
 
     # ---------- 全局快捷键
 
@@ -2040,6 +2291,12 @@ class Dock(QWidget):
     def nativeEvent(self, event_type, message):
         if event_type == b"windows_generic_MSG":
             msg = wintypes.MSG.from_address(int(message))
+            if hasattr(self, "_display_timer"):
+                # WM_DISPLAYCHANGE / WM_DPICHANGED / 从睡眠恢复
+                if msg.message in (0x007E, 0x02E0) or (msg.message == 0x0218 and msg.wParam in (6, 7, 18)):
+                    self.schedule_display()
+                elif TASKBAR_CREATED and msg.message == TASKBAR_CREATED:
+                    self._shell_refresh.start()
             if msg.message == WM_HOTKEY and 1 <= msg.wParam <= len(HOTKEY_ACTIONS):
                 self.run_hotkey(HOTKEY_ACTIONS[msg.wParam - 1][0])
                 return True, 0
@@ -2089,6 +2346,7 @@ class Dock(QWidget):
         self.announce([item.name], "mascot_notify", "mascot_notify_lines", "{name}……有新消息。")
 
     def on_window_activated(self, hwnd):
+        self.check_fullscreen()
         item = self.item_for_hwnd(hwnd) if hwnd else None
         if item is not None and item.attention:
             item.attention = False
@@ -2111,6 +2369,28 @@ class Dock(QWidget):
         p.drawEllipse(c, r, r)
 
     # ---------- 时钟 / 音量 / 托盘按钮
+
+    def draw_widget(self, p, kind, rect, hovered):
+        if hovered or kind == "media" or self.reveal < 1:
+            self.paint_widget(p, kind, rect, hovered)
+            return
+        # 小组件平移时不用重新排字；按分钟更新时钟和电量。
+        scale = self.devicePixelRatioF()
+        key = (self.theme["text"], self.B, self.orient, scale, rect.size(),
+               int(time.time() // 60) if kind == "clock" else 0)
+        cached = self._widget_cache.get(kind)
+        if not cached or cached[0] != key:
+            pm = QPixmap(math.ceil((rect.width()+16)*scale), math.ceil((rect.height()+16)*scale))
+            pm.setDevicePixelRatio(scale)
+            pm.fill(Qt.transparent)
+            q = QPainter(pm)
+            q.setRenderHints(p.renderHints())
+            self.paint_widget(q, kind, QRectF(8, 8, rect.width(), rect.height()))
+            q.end()
+            self._widget_cache[kind] = key, pm
+        else:
+            pm = cached[1]
+        p.drawPixmap(QPointF(round(rect.x()*scale)/scale-8, round(rect.y()*scale)/scale-8), pm)
 
     def paint_widget(self, p, kind, rect, hovered=False):
         """rect 是窗口坐标；竖着放时 rect 是窄而高的"""
@@ -2376,11 +2656,16 @@ class Dock(QWidget):
 
     def check_peek(self):
         now = time.monotonic()
-        cur = win32api.GetCursorPos()
+        cur = physical_cursor()
+        if cur is None:
+            return  # 本次无法确定位置，保留临时任务栏，下次再检查
         over = False
-        for h in taskbar_windows():
-            l, t, r, b = win32gui.GetWindowRect(h)
-            over = over or (l <= cur[0] < r and t <= cur[1] < b)
+        try:
+            for h in taskbar_windows():
+                l, t, r, b = win32gui.GetWindowRect(h)
+                over = over or (l <= cur[0] < r and t <= cur[1] < b)
+        except Exception:
+            return  # Explorer 刚重建，旧句柄失效
         # 托盘溢出区、音量 / 网络面板这些弹窗开着时也不要藏
         try:
             fg = win32gui.GetForegroundWindow()
@@ -2515,7 +2800,7 @@ class Dock(QWidget):
 
     def update_breath_timer(self):
         on = (self.cfg.get("mascot_breathe", True) and bool(self.cfg.get("mascot_image"))
-              and self.isVisible() and not self.fs_hidden)
+              and self.isVisible() and not self.fs_hidden and self.reveal > 0)
         if on and not self.breath_timer.isActive():
             self.breath_timer.start()
         elif not on and self.breath_timer.isActive():
@@ -2529,7 +2814,9 @@ class Dock(QWidget):
             self.update(mrect.adjusted(-4, -10, 4, 2).toAlignedRect())
 
     def run_hotkey(self, action):
-        if action == "desktop_icons":
+        if action == "emergency_restore":
+            self.emergency_restore()
+        elif action == "desktop_icons":
             self.set_option("hide_desktop_icons", not self.cfg["hide_desktop_icons"])
         elif action == "dock":
             self.set_user_hidden(not self.user_hidden)
@@ -2622,7 +2909,8 @@ class Dock(QWidget):
         self.set_metrics(int(self.cfg["icon_size"]))
         # 图标最大会显示多大，原图就留多大（多留的只是白占内存）
         global ICON_STORE
-        dpr = QGuiApplication.primaryScreen().devicePixelRatio()
+        screen = QGuiApplication.primaryScreen()
+        dpr = screen.devicePixelRatio() if screen else self.devicePixelRatioF()
         ICON_STORE = 128 if int(self.cfg["icon_size"]) * self.M * dpr <= 128 else 256
         for it in self.items + self.running_items:
             it.ensure_resolution()
@@ -2716,15 +3004,24 @@ class Dock(QWidget):
 
     def relayout_window(self):
         screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
         # 任务栏被我们藏起来时，系统仍给它留着位置，Dock 直接贴到屏幕边上占用那块地方
         scr = screen.geometry() if self.taskbar_hidden else screen.availableGeometry()
         avail = scr.height() if self.vertical else scr.width()
         # 屏幕放不下就按比例缩小图标（竖着放、图标多时常见）；有空间了再长回设定的大小
-        for _ in range(3):
-            target = max(28, min(int(self.cfg["icon_size"]), int(avail * self.B / self.needed_main())))
-            if target == self.B:
-                break
-            self.set_metrics(target)
+        # 高 DPI 下短边可能只有 720 个逻辑像素。按实际取整后的布局找最大可用尺寸。
+        low, high = 16, max(16, int(self.cfg["icon_size"]))
+        self.set_metrics(high)
+        if self.needed_main() > avail:
+            while low < high:
+                mid = (low + high + 1) // 2
+                self.set_metrics(mid)
+                if self.needed_main() <= avail:
+                    low = mid
+                else:
+                    high = mid - 1
+            self.set_metrics(low)
         B, M = self.B, self.M
         above = max(B * (M - 1) + B * 0.4 + 46, B * 2.1)
         cross = int(MARGIN + self.bar_h + above)
@@ -2756,6 +3053,11 @@ class Dock(QWidget):
 
     def set_option(self, key, value):
         self.cfg[key] = value
+        if key == "display_mode":
+            self.cfg["auto_hide"] = value == "auto"
+            self.update_display_mode()
+        if key == "animation_mode":
+            self.update_animation_rate()
         self.save_config()
         if key in ("icon_size", "magnify", "spread"):
             self.apply_metrics()
@@ -2763,6 +3065,7 @@ class Dock(QWidget):
             self.fs_hidden = False
             self.sync_visible()
         if key in ("hide_taskbar", "hide_desktop_icons"):
+            self._shell_paused = False
             self.apply_shell()
         if key == "show_running":
             self.monitor.poke()
@@ -2770,6 +3073,9 @@ class Dock(QWidget):
                 self.running_items = []
                 self.relayout_window()
         if key.startswith("skin"):
+            self._labels.clear()
+            self._bar_cache.clear()
+            self._widget_cache.clear()
             self.theme = build_skin(self.cfg["skin"], self.cfg)
             self._skin_pm = (None, None)      # 换了图（可能还是同一个文件名）就重新读
         if key.startswith("mascot"):
@@ -2902,7 +3208,36 @@ class Dock(QWidget):
 
     # ---------- 任务栏 / 桌面图标
 
+    def emergency_restore(self):
+        # Qt 槽抛异常后事件循环可能继续运行。暂停定时隐藏，保留磁盘上的偏好。
+        if not self._shell_paused or self.taskbar_hidden or self.icons_hidden:
+            self._shell_paused = True
+            self.peek_timer.stop()
+            self.taskbar_peek = False
+            restore_shell()
+            self.taskbar_hidden = self.icons_hidden = False
+            self.schedule_display()
+
+    def refresh_explorer(self):
+        current = explorer_identity()
+        if not current:
+            return  # 定时检查兜底
+        # 用真实任务栏的 HWND + PID 去重；自己广播也会收到，不能再次广播。
+        changed = current != self._explorer
+        self._explorer = current
+        _icon_views.clear()
+        if self.tray_host is not None:
+            self.tray_host.keep_on_top()
+            self.tray_host.cleanup()
+            if changed:
+                self.tray_host.request_icons()
+        self.apply_shell()
+        if changed:
+            self.schedule_display()
+
     def apply_shell(self):
+        if self._shell_paused:
+            return
         # Dock 被用户隐藏时把任务栏还回去，免得托盘图标也跟着看不见
         want_taskbar = self.cfg["hide_taskbar"] and not self.user_hidden
         want_icons = self.cfg["hide_desktop_icons"]
@@ -2963,6 +3298,8 @@ class Dock(QWidget):
             self.tray_bar.hide()
 
     def periodic(self):
+        if not self._shell_refresh.isActive() and explorer_identity() != self._explorer:
+            self._shell_refresh.start()
         self.check_fullscreen()
         self.sample_usage()
         if self.tray_host is not None:
@@ -3097,26 +3434,46 @@ class Dock(QWidget):
         """返回 slots[(类型, item, x, 宽)]、bar 矩形、悬停区域"""
         B, gap, pad = self.B, self.gap, self.pad
         slots = self.build_slots()
-        lefts, rws = self.rest_layout(slots)
         mx = self.mouse_pos.x() if self.mouse_pos is not None else None
+        L, C = self.L, self.C
+        key = (slots, L, C, B, self.orient, self.M, self.spread, mx, self.hover_amt, self.reveal)
+        if self._layout_key == key:
+            return self._layout_value
+        rest_key = (slots, L, B, self.vertical)
+        if rest_key != self._rest_key:
+            self._rest_value = self.rest_layout(slots)
+            self._rest_key = rest_key
+        lefts, rws = self._rest_value
+
+        # 对余弦放大曲线按格积分。相邻两格共享边界，光标在连续图标间
+        # 移动时总增量恒定，两端不再来回晃动。归一化后中心仍达到设定倍率。
+        pitch = B + gap
+        radius = self.spread * pitch
+        omega = math.pi / radius
+        gain = B * (self.M - 1) * self.hover_amt / (pitch + 2 * math.sin(omega*pitch/2) / omega)
+
+        def displacement(offset):
+            if abs(offset) >= radius:
+                return math.copysign(radius * gain, offset)
+            return gain * (offset + math.sin(omega*offset) / omega)
 
         sizes, extra_left = [], 0.0
         for (kind, _), left, rw in zip(slots, lefts, rws):
             w = rw
-            if kind in ("item", "gap") and mx is not None and self.hover_amt > 0 and self.M > 1:
-                d = abs(mx - (left + rw / 2)) / (B + gap)
-                if d < self.spread:
-                    w = rw * (1 + (self.M - 1) * (math.cos(math.pi * d / self.spread) + 1) / 2 * self.hover_amt)
+            if kind in ("item", "gap") and mx is not None and gain:
+                a = left - gap/2 - mx
+                b = a + pitch
+                if a < radius and b > -radius:
+                    lo, hi = displacement(a), displacement(b)
+                    w += hi - lo
+                    if a < 0:
+                        extra_left += min(hi, 0.0) - lo
             sizes.append(w)
-            if mx is not None:
-                # 光标左侧的增量向左长，右侧的向右长 —— 保证光标下的图标不“跑掉”
-                extra_left += (w - rw) * min(max((mx - left) / rw, 0.0), 1.0)
 
         result = []
-        L, C = self.L, self.C
         x = (lefts[0] if lefts else L / 2) - extra_left
         for (kind, item), w in zip(slots, sizes):
-            result.append((kind, item, x, w))
+            result.append((kind, item, round(x, 8), w))
             x += w + gap
 
         hide_off = (1 - self.reveal) * (self.bar_h + MARGIN + 4)
@@ -3128,10 +3485,12 @@ class Dock(QWidget):
         bar = QRectF(left, bottom - self.bar_h, right - left, self.bar_h)
         zone_top = C - MARGIN - pad - B * self.M - 10
         zone = QRectF(left, zone_top, right - left, C - zone_top)
-        return result, bar, zone
+        self._layout_key = key
+        self._layout_value = result, bar, zone
+        return self._layout_value
 
-    def item_at(self, pos):
-        slots, bar, zone = self.layout()
+    def item_at(self, pos, layout=None):
+        slots, bar, zone = layout or self.layout()
         if not zone.contains(pos) and not bar.contains(pos):
             return None
         for kind, item, x, w in slots:
@@ -3170,13 +3529,63 @@ class Dock(QWidget):
         bar_top = self.C - MARGIN - self.bar_h
         return pos.y() < bar_top - self.B * 1.3
 
+    def update_display_mode(self):
+        self._blocked = False
+        self._pending_block = None
+        self.hide_timer.stop()
+        if self.cfg["display_mode"] == "smart" and not (self.fs_hidden or self.user_hidden):
+            self.avoid_timer.start()
+        else:
+            self.avoid_timer.stop()
+        self.kick()
+
+    def resting_bar(self):
+        # 固定用未放大、未滑出的底栏。否则隐藏本身会解除遮挡，反复进出。
+        slots = self.build_slots(with_gap=False)
+        width = (sum(self.slot_width(k) for k, _ in slots) + self.gap * (len(slots) - 1)
+                 + 2 * self.pad) if slots else self.B * 3.2
+        bar = self.win_rect(QRectF((self.L - width) / 2, self.C - MARGIN - self.bar_h, width, self.bar_h))
+        # Dock 始终按主屏布局。隐藏或刚换边时 HWND 可能仍在旧位置，
+        # 从布局原点换算，避免跨屏时把整个虚拟桌面坐标乘以缩放倍数。
+        screen = QGuiApplication.primaryScreen()
+        origin = screen.geometry().topLeft()
+        offset = self.geometry().topLeft() - origin
+        scale = screen.devicePixelRatio()
+        bar.translate(offset)
+        return (origin.x() + round(bar.left() * scale), origin.y() + round(bar.top() * scale),
+                origin.x() + round(bar.right() * scale), origin.y() + round(bar.bottom() * scale))
+
+    def check_obstruction(self):
+        try:
+            bar = self.resting_bar()
+            fg = win32gui.GetForegroundWindow()
+        except Exception:
+            return
+        blocked = overlaps_bar(fg, bar) or any(overlaps_bar(h, bar) for h in self._window_handles if h != fg)
+        # 连续两次采样一致才改变状态，过滤快速拖窗。
+        if blocked != self._blocked and blocked == self._pending_block:
+            self._blocked = blocked
+            self.kick()
+        self._pending_block = blocked
+
+    def should_hide(self):
+        mode = self.cfg["display_mode"]
+        return mode == "auto" or (mode == "smart" and self._blocked)
+
     # ---------- 动画
 
+    def update_animation_rate(self):
+        screen = QGuiApplication.primaryScreen()
+        hz = screen.refreshRate() if screen else 60
+        self.anim.setInterval(animation_interval(self.cfg["animation_mode"], hz))
+
     def kick(self):
+        if self.fs_hidden or self.user_hidden:
+            return
         if not self.anim.isActive():
             self._last_tick = time.monotonic()
             self.anim.start()
-        self.update_dock()
+        # 高频鼠标输入只更新目标位置，共用下一帧重绘。
 
     def dirty_rect(self):
         """这一帧可能变化的区域：Dock 条 + 名称气泡 + 看板娘和她的台词气泡"""
@@ -3193,44 +3602,85 @@ class Dock(QWidget):
                                int(mrect.width() + extra + 10), self.height()))
         return r & self.rect()
 
-    def update_dock(self):
+    def wave_damage(self):
+        # 只有完全展开且栏体位置不变时才做局部更新。切换状态一律重画。
+        slots, bar, _ = self.layout()
+        mx = self.mouse_pos.x()
+        left, right = mx, mx
+        for kind, item, x, width in slots:
+            if kind == "item" and width > self.B:
+                left = min(left, x - width * .4)
+                right = max(right, x + width * 1.4)
+            if x-self.gap/2 <= mx < x+width+self.gap/2:
+                if kind != "item":
+                    self._wave_bar = None
+                    return None
+                pm = self.label_sprite(item)
+                half = pm.width() / pm.devicePixelRatioF() / 2 + 5
+                left = min(left, x + width/2 - half)
+                right = max(right, x + width/2 + half)
+        region = QRectF(left-4, 0, right-left+8, self.height()).toAlignedRect()
+        key = (bar, self.orient, self._rest_key)
+        damage = region.united(self._wave_rect) if self._wave_bar == key else None
+        self._wave_bar, self._wave_rect = key, region
+        return damage
+
+    def update_dock(self, bouncing=False):
+        if (self.hovered and self.hover_amt == 1 and self.reveal == 1 and self.mouse_pos is not None
+                and not (bouncing or self.vertical or self.dragging or self.ext_drag or self.mascot_dragging)
+                and self.M > 1 and time.monotonic() >= self.mascot_say_until):
+            damage = self.wave_damage()
+            if damage is not None:
+                self.update(damage)
+                return
+        else:
+            self._wave_bar = None
         # 分层窗口每次刷新都要把画面交给 DWM，只更新变化的那块能省不少 CPU / 显卡
         r = self.dirty_rect()
         self.update(r.united(self._last_dirty))
         self._last_dirty = r
 
     def tick(self):
+        if self._pending_mouse is not None:
+            self.mouse_pos, self._pending_mouse = self._pending_mouse, None
+            if self.hovered:
+                self.update_preview_target(self.item_at(self.mouse_pos))
         now = time.monotonic()
         dt = min(now - self._last_tick, 0.05)
         self._last_tick = now
-        k = min(1.0, dt * 14)
 
         # 预览弹窗开着时保持放大，图标不会从弹窗下面“缩走”
         active = (self.hovered or self.dragging or self.ext_drag or self.preview.isVisible()
                   or self.group_popup.isVisible())
         dragging_out = self.dragging and self.mouse_pos is not None and self.in_remove_zone(self.mouse_pos)
         target_h = 1.0 if active and not dragging_out else 0.0
+        k = 1 - math.exp(-dt * (19 if target_h else 15))
         self.hover_amt += (target_h - self.hover_amt) * k
         if abs(self.hover_amt - target_h) < 0.004:
             self.hover_amt = target_h
 
-        noticing = now < self.attention_until     # 来消息了，自动隐藏的 Dock 冒出来一会儿
-        if self.cfg["auto_hide"] and not (active or self.menu_open or noticing) and now >= self.hide_after:
-            target_r = 0.0
-        else:
-            target_r = 1.0
-        self.reveal += (target_r - self.reveal) * min(1.0, dt * 11)
+        deadline = max(self.hide_after, self.attention_until)
+        can_hide = self.should_hide() and not (active or self.menu_open or self.mascot_press is not None)
+        target_r = 0.0 if can_hide and now >= deadline else 1.0
+        was_hidden = self.reveal == 0
+        self.reveal += (target_r - self.reveal) * (1 - math.exp(-dt * (18 if target_r else 13)))
         if abs(self.reveal - target_r) < 0.004:
             self.reveal = target_r
+        if was_hidden != (self.reveal == 0):
+            self.update_breath_timer()
 
         bouncing = any(now - it.bounce_start < BOUNCE_TIME for it in self.items + self.running_items) \
             or now - self.mascot_bounce < MASCOT_HOP
-        waiting_hide = self.cfg["auto_hide"] and not active and (now < self.hide_after or noticing)
-        self.update_dock()
-        if self.hover_amt == target_h and self.reveal == target_r and not bouncing and not waiting_hide:
+        self.update_dock(bouncing)
+        if (self.hover_amt == target_h and self.reveal == target_r and not bouncing
+                and now - self._last_motion > 0.025):
             self.anim.stop()
+            if can_hide and now < deadline:
+                self.hide_timer.start(math.ceil((deadline - now) * 1000))
 
     def set_hovered(self, value):
+        if not value:
+            self._pending_mouse = None
         if value == self.hovered:
             return
         self.hovered = value
@@ -3244,7 +3694,7 @@ class Dock(QWidget):
 
     def check_hover(self):
         # 兜底：鼠标快速划出时 leaveEvent 偶尔收不到
-        if self.dragging or self.menu_open:
+        if self.dragging or self.menu_open or self._pending_mouse is not None:
             return
         pos = self.abs_pt(QPointF(self.mapFromGlobal(QCursor.pos())))
         _, bar, zone = self.layout()
@@ -3258,7 +3708,64 @@ class Dock(QWidget):
 
     # ---------- 绘制
 
-    def paintEvent(self, _):
+    def draw_bar(self, p, th, bar):
+        if self.hover_amt < 1 or self.reveal < 1 or th["bg"] in ("none", "image"):
+            paint_background(p, th, bar, self.skin_image())
+            return
+        # 放大稳定后，鱼眼移动主要改变栏体的位置。按物理像素复用完整抗锯齿背景。
+        scale = self.devicePixelRatioF()
+        w, h = round(bar.width()*scale), round(bar.height()*scale)
+        key = (w, h, scale, self.orient, th["opacity"])
+        pm = self._bar_cache.get(key)
+        if pm is None:
+            pm = QPixmap(w+6, h+6)
+            pm.setDevicePixelRatio(scale)
+            pm.fill(Qt.transparent)
+            q = QPainter(pm)
+            q.setRenderHints(p.renderHints())
+            paint_background(q, th, QRectF(3/scale, 3/scale, w/scale, h/scale))
+            q.end()
+            if len(self._bar_cache) >= 6:
+                self._bar_cache.pop(next(iter(self._bar_cache)))
+            self._bar_cache[key] = pm
+        p.drawPixmap(QPointF((round(bar.x()*scale)-3)/scale, (round(bar.y()*scale)-3)/scale), pm)
+
+    def label_sprite(self, item):
+        scale = self.devicePixelRatioF()
+        key = (item, item.name, self.B, self.width(), scale, int(time.time() // 60))
+        pm = self._labels.get(key)
+        if pm is None:
+            text = self.item_label(item)
+            font = QFont("Microsoft YaHei UI")
+            font.setPixelSize(max(12, round(self.B * .25)))
+            fm = QFontMetricsF(font)
+            if fm.horizontalAdvance(text) + 20 > self.width()-4:
+                text = fm.elidedText(text, Qt.ElideRight, max(40, self.width()-24))
+            width, height = fm.horizontalAdvance(text)+20, fm.height()+8
+            pm = QPixmap(math.ceil((width+4)*scale), math.ceil((height+4)*scale))
+            pm.setDevicePixelRatio(scale)
+            pm.fill(Qt.transparent)
+            q = QPainter(pm)
+            q.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+            q.setFont(font)
+            border = self.theme["label_border"]
+            q.setPen(QPen(qc(border), 1) if border else Qt.NoPen)
+            q.setBrush(qc(self.theme["label_bg"]))
+            r = QRectF(2, 2, width, height)
+            q.drawRoundedRect(r, height/2, height/2)
+            q.setPen(qc(self.theme["label_fg"]))
+            q.drawText(r, Qt.AlignCenter, text)
+            q.end()
+            if len(self._labels) >= 48:
+                self._labels.clear()
+            self._labels[key] = pm
+        return pm
+
+    def item_label(self, item):
+        used = self.usage_today(item)
+        return item.name + ("  ·  今天 " + fmt_duration(used) if used >= 60 else "")
+
+    def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
         slots, bar, zone = self.layout()        # 抽象坐标（横着贴底边）
@@ -3270,17 +3777,19 @@ class Dock(QWidget):
 
         # 几乎透明的命中区域：分层窗口里 alpha=0 的像素会被鼠标穿透
         if self.hovered or self.dragging or self.ext_drag:
+            p.setCompositionMode(QPainter.CompositionMode_Source)
             p.fillRect(W(zone), QColor(0, 0, 0, 1))
-        if self.cfg["auto_hide"] and self.reveal < 0.5:
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        if self.reveal < 0.5:
             p.fillRect(W(QRectF(bar.left(), self.C - 3, bar.width(), 3)), QColor(0, 0, 0, 1))
-        if self.reveal > 0.5:
+        if self.reveal > 0.5 and not (self.hovered or self.dragging or self.ext_drag):
             p.fillRect(bar_w, QColor(0, 0, 0, 1))   # 透明皮肤 / 低不透明度时也能接住鼠标
 
         hovered_item = drop_rect = None
         if self.reveal > 0.01:
             p.setOpacity(min(1.0, self.reveal * 1.5))
-            path = bar_path(th, bar_w)
-            paint_background(p, th, bar_w, self.skin_image())
+            path = bar_path(th, bar_w) if th["reflection"] else None
+            self.draw_bar(p, th, bar_w)
 
             if not slots:
                 p.setPen(qc(th["text"]))
@@ -3291,7 +3800,18 @@ class Dock(QWidget):
             base_y = icon_base_y(th, bar, self.pad)
             ind_y = indicator_y(th, bar, self.pad)
             hovered_widget = group_rect = None
+            clip = event.rect()
+            c0, c1 = clip.left() - B*.5, clip.right() + B*.5
+            # 预合成图标的外围是透明留白，矩形外缘无需再做路径抗锯齿。
+            # 纹理内部仍用 SmoothPixmapTransform，保持亚像素平滑移动。
+            sprites = (th["shadow"] and not th["glow"] and not th["reflection"]
+                       and self.reveal == 1 and self.hover_amt == 1 and not self.dragging)
+            if sprites:
+                p.setRenderHint(QPainter.Antialiasing, False)
             for kind, item, x, w in slots:
+                if not self.vertical and (x+w < c0 or x > c1) and not (self.hovered and self.mouse_pos
+                        and x - self.gap/2 <= self.mouse_pos.x() < x+w+self.gap/2):
+                    continue
                 if kind == "sep":
                     p.setPen(QPen(qc(th["sep"]), 1))
                     cx = x + w / 2
@@ -3300,8 +3820,10 @@ class Dock(QWidget):
                 in_slot = (self.mouse_pos is not None and self.hovered and not self.dragging
                            and x - self.gap / 2 <= self.mouse_pos.x() < x + w + self.gap / 2)
                 if kind in WIDGET_KINDS:
+                    if sprites:
+                        p.setRenderHint(QPainter.Antialiasing)
                     wrect = W(QRectF(x, bar.top(), w, bar.height()))
-                    self.paint_widget(p, kind, wrect, in_slot)
+                    self.draw_widget(p, kind, wrect, in_slot)
                     if in_slot:
                         hovered_widget = (kind, wrect)
                     continue
@@ -3310,7 +3832,9 @@ class Dock(QWidget):
                 t = now - item.bounce_start
                 bounce = abs(math.sin(math.pi * t / (BOUNCE_TIME / 2))) * B * 0.38 * (1 - t / BOUNCE_TIME) \
                     if 0 <= t < BOUNCE_TIME else 0.0
-                rect = W(QRectF(x, base_y - w - bounce, w, w))
+                rect = QRectF(x, base_y - w - bounce, w, w)
+                if self.orient != "bottom":
+                    rect = W(rect)
                 hovered = in_slot
                 paint_item(p, th, item, rect, base_y, False, hovered and self.hover_amt > 0.5,
                            path, ind_y, B, dpr)
@@ -3318,6 +3842,7 @@ class Dock(QWidget):
                     ip = P(QPointF(x + w / 2, ind_y))
                     paint_indicator(p, th, ip.x(), ip.y(), B)
                 if item.attention:
+                    p.setRenderHint(QPainter.Antialiasing)
                     self.paint_badge(p, rect)
                 if hovered:
                     hovered_item = (item, rect)
@@ -3326,8 +3851,10 @@ class Dock(QWidget):
                 if item is self.group_drop:
                     group_rect = rect
 
+            if sprites:
+                p.setRenderHint(QPainter.Antialiasing)
             mrect = self.mascot_rect(bar)
-            if mrect is not None:
+            if mrect is not None and (now < self.mascot_say_until or clip.intersects(mrect.toAlignedRect())):
                 pm = self.mascot_pixmap()
                 p.drawPixmap(mrect, pm, QRectF(pm.rect()))
                 if now < self.mascot_say_until:
@@ -3344,9 +3871,15 @@ class Dock(QWidget):
                 self.draw_label(p, "放进分组" if self.group_drop.children is not None else "建立分组", group_rect)
             elif hovered_item and self.hover_amt > 0.5 and not self.preview.isVisible() \
                     and not self.group_popup.isVisible():
-                used = self.usage_today(hovered_item[0])
-                text = hovered_item[0].name + ("  ·  今天 " + fmt_duration(used) if used >= 60 else "")
-                self.draw_label(p, text, hovered_item[1])
+                item, rect = hovered_item
+                if self.orient == "bottom":
+                    pm = self.label_sprite(item)
+                    size = pm.deviceIndependentSize()
+                    x = min(max(rect.center().x() - size.width()/2, 0), self.width()-size.width())
+                    y = max(0, rect.top()-size.height()-6)
+                    p.drawPixmap(QPointF(round(x*dpr)/dpr, round(y*dpr)/dpr), pm)
+                else:
+                    self.draw_label(p, self.item_label(item), rect)
             elif hovered_widget and self.hover_amt > 0.5:
                 self.draw_label(p, self.widget_tip(hovered_widget[0]), hovered_widget[1])
 
@@ -3416,7 +3949,7 @@ class Dock(QWidget):
     def enterEvent(self, e):
         pos = self.abs_pt(e.position())
         _, bar, zone = self.layout()
-        if bar.contains(pos) or (self.cfg["auto_hide"] and pos.y() >= self.C - 4):
+        if bar.contains(pos) or (self.should_hide() and pos.y() >= self.C - 4):
             self.mouse_pos = pos
             self.set_hovered(True)
 
@@ -3427,6 +3960,13 @@ class Dock(QWidget):
     def mouseMoveEvent(self, e):
         self.mouse_win = e.position()
         pos = self.abs_pt(e.position())
+        if (self.hovered and self.hover_amt == 1 and not self.dragging and not self.press_item
+                and self.mascot_press is None and self._layout_key and self._layout_value[2].contains(pos)):
+            self._pending_mouse = pos
+            self._last_motion = time.monotonic()
+            self.kick()
+            return
+        self._pending_mouse = None
         self.mouse_pos = pos
         if self.mascot_press is not None and (e.buttons() & Qt.LeftButton):
             if not self.mascot_dragging and (e.position() - self.mascot_press).manhattanLength() > 6:
@@ -3448,15 +3988,20 @@ class Dock(QWidget):
                 self.group_drop = self.group_target_at(pos.x())
                 self.drop_idx = None if self.group_drop is not None else self.calc_drop_idx(pos.x())
         else:
-            _, bar, zone = self.layout()
+            layout = self.layout()
+            _, bar, zone = layout
             self.set_hovered(bar.contains(pos) or (self.hovered and zone.contains(pos)))
             if self.hovered:
-                self.update_preview_target(self.item_at(pos))
+                self._last_motion = time.monotonic()
+                self.update_preview_target(self.item_at(pos, layout))
         self.kick()
 
     def mousePressEvent(self, e):
         self.mouse_win = e.position()
         pos = self.abs_pt(e.position())
+        if self._pending_mouse is not None:
+            self.mouse_pos = pos
+            self._pending_mouse = None
         self.preview_timer.stop()
         self.preview.hide()
         mrect = self.mascot_rect(self.layout()[1])
@@ -3488,7 +4033,7 @@ class Dock(QWidget):
             else:
                 self.poke_mascot()
             self.mascot_press, self.mascot_dragging = None, False
-            self.update()
+            self.kick()
             return
         if self.dragging:
             item = self.items.pop(self.drag_idx)
@@ -3684,6 +4229,7 @@ class Dock(QWidget):
         return pinned.get(self._owners[key])
 
     def on_windows_update(self, groups):
+        self._window_handles = tuple(h for _, _, handles in groups for h in handles)
         pinned = self.pinned_targets()
         old_running = {it.target: it for it in self.running_items}
         new_running = []
@@ -3973,7 +4519,8 @@ class Dock(QWidget):
         option("隐藏桌面图标" + ("\t" + hk if hk else ""), "hide_desktop_icons")
         sm.addAction("快捷键设置…", self.edit_hotkeys)
         sm.addSeparator()
-        option("自动隐藏 Dock", "auto_hide")
+        radio("显示模式", "display_mode", [("始终显示", "always"), ("自动隐藏", "auto"), ("智能避让", "smart")])
+        radio("动画帧率", "animation_mode", [("节能 · 30", "eco"), ("流畅 · 60", "smooth"), ("跟随屏幕", "screen")])
         option("全屏程序时隐藏 Dock", "hide_on_fullscreen")
         toggle("开机自启", autostart_enabled(), set_autostart)
         sm.addSeparator()
@@ -4084,24 +4631,23 @@ class Dock(QWidget):
         if should_show and not self.isVisible():
             self.show()
         elif not should_show and self.isVisible():
+            self.anim.stop()
+            self._pending_mouse = None
+            self.hover_check.stop()
+            self.hovered = False
+            self.hover_amt = 0
             self.hide()
             self.preview.hide()
             self.group_popup.hide()
         self.update_breath_timer()
         self.sync_tray_bar()
+        self.update_display_mode()
 
     def check_fullscreen(self):
         # 不管“全屏时隐藏”开没开都要检测：游戏时长提醒也靠它
         fs = False
         try:
-            hwnd = win32gui.GetForegroundWindow()
-            if hwnd and win32process.GetWindowThreadProcessId(hwnd)[1] != os.getpid() \
-                    and win32gui.GetClassName(hwnd) not in SKIP_CLASSES:
-                l, t, r, b = win32gui.GetWindowRect(hwnd)
-                mon = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
-                ml, mt, mr, mb = win32api.GetMonitorInfo(mon)["Monitor"]
-                mine = win32api.MonitorFromWindow(int(self.winId()), win32con.MONITOR_DEFAULTTONEAREST)
-                fs = mon == mine and l <= ml and t <= mt and r >= mr and b >= mb
+            fs = fullscreen_window(win32gui.GetForegroundWindow(), int(self.winId()))
         except Exception:
             fs = False
         if fs and self.fs_since is None:
@@ -4119,12 +4665,23 @@ class Dock(QWidget):
     def showEvent(self, e):
         super().showEvent(e)
         # 点击 Dock 不抢焦点，这样“再点一次最小化”才能判断出前台窗口
+        self.update_breath_timer()
         hwnd = int(self.winId())
         ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
         win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex | WS_EX_NOACTIVATE)
         QTimer.singleShot(0, self.sync_tray_bar)     # 托盘栏跟着 Dock 一起出现
 
     def shutdown(self):
+        global _shell_owner
+        _shell_owner = None
+        self._shell_paused = True
+        self.shell_timer.stop()
+        self.preview_warmup.stop()
+        self.avoid_timer.stop()
+        self.anim.stop()
+        self.hide_timer.stop()
+        self._shell_refresh.stop()
+        self._display_timer.stop()
         # 退出时一定把任务栏和桌面图标还回去
         restore_shell()
         self.save_config()
@@ -4537,6 +5094,8 @@ class TrayBar(QWidget):
     def relayout(self):
         w = round(self.HANDLE + (self.full_width() - self.HANDLE) * self.amt)
         screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
         scr = screen.geometry() if self.dock.taskbar_hidden else screen.availableGeometry()
         y = scr.top() + 6
         if self.dock.orient == "top":
@@ -4646,8 +5205,9 @@ class TrayBar(QWidget):
     def click(self, e, kind):
         _, ic = self.icon_at(e.position())
         if ic is not None:
-            x, y = win32api.GetCursorPos()          # 物理像素坐标，程序拿它定位自己的菜单
-            ic.send(kind, x, y)
+            pos = physical_cursor(self, e)
+            if pos is not None:
+                ic.send(kind, *pos)
 
     def mouseReleaseEvent(self, e):
         if self.handle_rect().contains(e.position()):
@@ -5027,6 +5587,7 @@ class SkinCenter(QDialog):
         self.value_label.setText("%d%%" % v)
         self.dock.cfg["skin_opacity"] = v / 100
         self.dock.theme = build_skin(self.dock.cfg["skin"], self.dock.cfg)
+        self.dock._bar_cache.clear()
         self.dock.update()
         self.refresh()
         self._save_later()
@@ -5177,9 +5738,23 @@ def send_to_running(msg):
 
 
 def main():
+    diagnostic = sys.argv[1:] == ["--self-test"]
+    if diagnostic:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_NAME)
+
+    if diagnostic:
+        # 必须先于单实例、托盘及所有配置写入，允许常驻版运行时独立验包。
+        pm = QPixmap(BUILTIN_MASCOT)
+        if pm.isNull() or make_app_icon().isNull() or not HAVE_MEDIA:
+            return 2
+        if not parse_hotkey(dict((k, v) for k, _, v in HOTKEY_ACTIONS)["emergency_restore"]):
+            return 3
+        menu = QMenu()
+        menu.addAction(APP_NAME + " " + APP_VERSION)
+        return 0 if not menu.grab().isNull() else 4
 
     if "--restore" in sys.argv:
         if not send_to_running(b"restore"):
@@ -5212,7 +5787,10 @@ def main():
     cfg, first_run = load_config()
     if first_run:
         cfg["items"] = [{"path": p} for p in default_item_paths()]
+    global _shell_owner
+    atexit.register(restore_shell)  # 仅主实例注册，重复启动不能干预正在运行的 Dock
     dock = Dock(cfg, tray_message)
+    _shell_owner = dock
     if first_run:
         dock.save_config()
 
@@ -5220,9 +5798,10 @@ def main():
         conn = server.nextPendingConnection()
 
         def read():
-            if b"restore" in bytes(conn.readAll()):
+            command = bytes(conn.readAll())
+            if command == b"restore":
                 dock.restore_shell_options()
-            else:
+            elif command == b"show":
                 dock.set_user_hidden(False)
         conn.readyRead.connect(read)
 
@@ -5245,7 +5824,12 @@ def main():
 
     dock.show()
     app.aboutToQuit.connect(dock.shutdown)
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        if _shell_owner is not None:
+            dock.shutdown()
+        atexit.unregister(restore_shell)
 
 
 if __name__ == "__main__":

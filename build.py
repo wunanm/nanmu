@@ -17,20 +17,19 @@ src = open(os.path.join(ROOT, "nanmu_dock.pyw"), encoding="utf-8").read()
 version = re.search(r'APP_VERSION = "([^"]+)"', src).group(1)
 
 subprocess.check_call([
-    sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
-    "--name", NAME, "--icon", os.path.join("assets", "icon.ico"),
-    "--add-data", "%s;assets" % os.path.join("assets", "mascot_default.png"),
-    "--collect-submodules", "winrt",            # “正在播放”用到的 Windows 媒体接口
-    "nanmu_dock.pyw",
+    sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+    "NanmuDock.spec",
 ], cwd=ROOT)
 
 dist = os.path.join(ROOT, "dist", NAME)
+subprocess.run([os.path.join(dist, NAME + ".exe"), "--self-test"], check=True, timeout=60)
 with open(os.path.join(dist, "恢复任务栏和桌面图标.bat"), "w", encoding="ascii") as f:
     f.write('@echo off\r\nstart "" "%~dp0NanmuDock.exe" --restore\r\n')
 shutil.copy2(os.path.join(ROOT, "LICENSE"), dist)
 with open(os.path.join(dist, "使用说明.txt"), "w", encoding="utf-8-sig") as f:
     f.write("楠木 Dock v%s\r\n\r\n"
             "双击 NanmuDock.exe 启动，右键 Dock 打开设置和皮肤中心。\r\n"
+            "Ctrl+Alt+Shift+F12 临时恢复任务栏和桌面图标，可在快捷键设置里更改。\r\n"
             "隐藏任务栏后如果 Dock 被强制结束，双击“恢复任务栏和桌面图标.bat”即可恢复。\r\n"
             "配置保存在本文件夹的 dock_config.json，整个文件夹可以随意挪动。\r\n" % version)
 
