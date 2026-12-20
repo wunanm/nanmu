@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 def smoke():
     root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
     loader = importlib.machinery.SourceFileLoader("smoke_dock", str(root / "nanmu_dock.pyw"))
     d = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     hook = sys.excepthook

@@ -8,6 +8,7 @@ from contextlib import ExitStack
 import psutil
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
 folder = Path(sys.argv[1]).resolve()
 label = sys.argv[2]
 src = (folder if label.startswith('old') else root) / 'nanmu_dock.pyw'

@@ -9,7 +9,7 @@ a = Analysis(
     ['nanmu_dock.pyw'],
     pathex=[],
     binaries=[],
-    datas=[('assets/mascot_default.png', 'assets')],
+    datas=[('assets/mascot', 'assets/mascot')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

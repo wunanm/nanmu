@@ -29,6 +29,10 @@ shutil.copy2(os.path.join(ROOT, "LICENSE"), dist)
 with open(os.path.join(dist, "使用说明.txt"), "w", encoding="utf-8-sig") as f:
     f.write("楠木 Dock v%s\r\n\r\n"
             "双击 NanmuDock.exe 启动，右键 Dock 打开设置和皮肤中心。\r\n"
+            "右键看板娘切换薄荷绿 / 雾灰、选择差分包或开始专注。\r\n"
+            "启动后可调用 NanmuDock.exe --say \"测试完成\" --state success。\r\n"
+            "播报状态可选 idle、happy、notify、music、working、success、error、sleepy。\r\n"
+            "本机播报限当前 Windows 用户，可在看板娘菜单关闭。玩游戏时会延迟播报。\r\n"
             "Ctrl+Alt+Shift+F12 临时恢复任务栏和桌面图标，可在快捷键设置里更改。\r\n"
             "隐藏任务栏后如果 Dock 被强制结束，双击“恢复任务栏和桌面图标.bat”即可恢复。\r\n"
             "配置保存在本文件夹的 dock_config.json，整个文件夹可以随意挪动。\r\n" % version)

@@ -16,6 +16,7 @@ from PySide6.QtCore import QEvent, QEventLoop, QTimer
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
 loader = importlib.machinery.SourceFileLoader("dock_under_test", str(root / "nanmu_dock.pyw"))
 d = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 old_hook = sys.excepthook
@@ -175,7 +176,7 @@ class Recovery(Isolated):
         self.assertEqual(d.animation_interval("smooth", 144), 17)
 
 
-class DockTest(Isolated):
+class DockFixture(Isolated):
     def setUp(self):
         super().setUp()
         self.swap(d, "HAVE_MEDIA", False)
@@ -206,6 +207,8 @@ class DockTest(Isolated):
             self.w.tick()
         self.assertFalse(self.w.anim.isActive())
 
+
+class DockTest(DockFixture):
     def test_menu(self):
         m = d.QMenu()
         self.w.build_settings_menu(m)

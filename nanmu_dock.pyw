@@ -24,6 +24,9 @@ import os
 import sys
 import json
 import atexit
+import argparse
+from mascot import Wardrobe, Focus, mood, STATES
+import mascot_ipc
 import gc
 import re
 import math
@@ -67,7 +70,7 @@ except Exception:
     HAVE_MEDIA = False
 
 APP_NAME = "楠木 Dock"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 INSTANCE_KEY = "NanmuDock_SingleInstance"
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(APP_DIR, "dock_config.json")
@@ -76,6 +79,8 @@ LOG_PATH = os.path.join(APP_DIR, "dock_error.log")
 # 随程序发布的资源；打包成 exe 后在 PyInstaller 的解压目录里
 ASSETS_DIR = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "assets")
 BUILTIN_MASCOT = os.path.join(ASSETS_DIR, "mascot_default.png")
+BUILTIN_PACK = os.path.join(ASSETS_DIR, "mascot", "manifest.json")
+PACKS = {"@builtin": BUILTIN_PACK, "@sage": os.path.join(ASSETS_DIR, "mascot", "sage.json")}
 
 DEFAULT_CONFIG = {
     "position": "bottom",     # Dock 位置：bottom / top / left / right
@@ -87,6 +92,8 @@ DEFAULT_CONFIG = {
     "skin_image": "",         # 图片皮肤的图片
     "skin_opacity": 1.0,      # 背景不透明度 0.2~1
     "mascot_image": "",       # 看板娘图片（建议透明背景 PNG），站在 Dock 旁边
+    "mascot_pack": "",
+    "mascot_local": True,
     "mascot_side": "right",   # left / right
     "mascot_size": 2.6,       # 高度 = 图标大小 × 这个倍数
     "mascot_lines": ["……", "嗯？", "有什么事吗？", "今天也辛苦了。", "（伸了个懒腰）"],
@@ -1956,6 +1963,9 @@ def load_config():
         hotkeys["desktop_icons"] = saved["hotkey_desktop_icons"]
     hotkeys.update(saved.get("hotkeys") or {})
     cfg["hotkeys"] = hotkeys
+    if "mascot_pack" not in saved and cfg.get("mascot_image"):
+        # 升级时启用若叶睦，原图路径保留，随时能切回去。
+        cfg["mascot_pack"] = "@builtin"
     cfg.pop("hotkey_desktop_icons", None)
     if saved.get("display_mode") not in ("always", "auto", "smart"):
         cfg["display_mode"] = "auto" if cfg["auto_hide"] else "always"
@@ -2109,6 +2119,16 @@ class Dock(QWidget):
         self.mascot_bounce = -10.0
         self.mascot_line = ""
         self.mascot_say_until = 0.0
+        self.wardrobe = None
+        self.speech_state = None
+        self.speech_timer = QTimer(self, singleShot=True, timeout=self._say_done)
+        self.speech_timer.setTimerType(Qt.PreciseTimer)
+        self.focus_clock = Focus(self)
+        self.focus_clock.changed.connect(self.update)
+        self.focus_clock.finished.connect(self.focus_done)
+        self.deferred = []
+        self.focus_pending = False
+        self.load_wardrobe()
         self._seen_apps = None        # {exe: 最后一次看到它有窗口的时间}，用来判断“新打开”
         self._last_state = None
         self._owner_sig, self._owners = None, {}   # 运行中程序 → 所属固定项 的缓存
@@ -2343,7 +2363,7 @@ class Dock(QWidget):
             group.bounce_start = item.bounce_start
         self.attention_until = time.monotonic() + 4      # 自动隐藏模式下冒出来 4 秒
         self.kick()
-        self.announce([item.name], "mascot_notify", "mascot_notify_lines", "{name}……有新消息。")
+        self.announce([item.name], "mascot_notify", "mascot_notify_lines", "{name}……有新消息。", "notify")
 
     def on_window_activated(self, hwnd):
         self.check_fullscreen()
@@ -2746,6 +2766,9 @@ class Dock(QWidget):
         self.minute_timer.start(int((60 - now % 60) * 1000) + 50)    # 对齐到整分
 
     def on_minute(self):
+        self.focus_clock.check()
+        if self.wardrobe:
+            self.update()
         self.schedule_minute()
         if self.widget_kinds():
             self.update()                 # 时钟走字
@@ -2799,7 +2822,7 @@ class Dock(QWidget):
                 return
 
     def update_breath_timer(self):
-        on = (self.cfg.get("mascot_breathe", True) and bool(self.cfg.get("mascot_image"))
+        on = (self.cfg.get("mascot_breathe", True) and bool(self.wardrobe or self.cfg.get("mascot_image"))
               and self.isVisible() and not self.fs_hidden and self.reveal > 0)
         if on and not self.breath_timer.isActive():
             self.breath_timer.start()
@@ -3053,6 +3076,10 @@ class Dock(QWidget):
 
     def set_option(self, key, value):
         self.cfg[key] = value
+        if key == "mascot_image":
+            self.cfg["mascot_pack"] = ""
+        if key in ("mascot_image", "mascot_pack"):
+            self.load_wardrobe()
         if key == "display_mode":
             self.cfg["auto_hide"] = value == "auto"
             self.update_display_mode()
@@ -3113,8 +3140,35 @@ class Dock(QWidget):
 
     # ---------- 看板娘
 
+    def load_wardrobe(self):
+        value = self.cfg.get("mascot_pack")
+        self.wardrobe = None
+        if value:
+            try:
+                self.wardrobe = Wardrobe(PACKS.get(value, value))
+            except (OSError, ValueError, TypeError, RuntimeError) as e:
+                log_error("差分包不可用，回退到单图: %r" % e)
+
+    def choose_wardrobe(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择差分包清单", os.path.join(APP_DIR, "skins"),
+                                              "看板娘清单 (manifest.json)")
+        if path:
+            try:
+                Wardrobe(path)
+            except (OSError, ValueError, RuntimeError) as e:
+                QMessageBox.warning(self, "无法加载差分包", str(e))
+                return
+            self.set_option("mascot_pack", path)
+
+    def current_mood(self):
+        talking = self.speech_state if time.monotonic() < self.mascot_say_until else None
+        playing = bool(getattr(self, "media_info", None) and self.media_info.get("playing"))
+        return mood(talking, playing, self.focus_clock.deadline is not None, time.localtime().tm_hour)
+
     def mascot_pixmap_raw(self):
         """看板娘原图（只用来算宽高比），按路径缓存"""
+        if self.wardrobe:
+            return self.wardrobe.idle
         path = self.cfg.get("mascot_image") or ""
         if not path:
             return None
@@ -3128,6 +3182,8 @@ class Dock(QWidget):
         if src is None or self.mascot_h <= 0:
             return None
         height = int(self.mascot_h * self.devicePixelRatioF())
+        if self.wardrobe:
+            return self.wardrobe.sprite(self.current_mood(), height)
         key = (self.cfg.get("mascot_image"), height)
         if self._mascot_pm[0] != key:
             self._mascot_pm = (key, QPixmap.fromImage(src.scaledToHeight(height, Qt.SmoothTransformation)))
@@ -3173,38 +3229,115 @@ class Dock(QWidget):
     def poke_mascot(self):
         lines = [s for s in self.cfg.get("mascot_lines") or [] if s] or ["……"]
         choices = [s for s in lines if s != self.mascot_line] or lines     # 不连着说同一句
-        self.mascot_say(random.choice(choices))
+        self.mascot_say(random.choice(choices), state="happy")
 
-    def mascot_say(self, text, seconds=2.8):
+    def mascot_say(self, text, seconds=2.8, state=None):
         self.mascot_line = text
+        self.speech_state = state
         now = time.monotonic()
         self.mascot_bounce = now
         self.mascot_say_until = now + seconds
-        QTimer.singleShot(int(seconds * 1000) + 100, self._say_done)
+        if state:
+            self.attention_until = max(self.attention_until, self.mascot_say_until)
+        self.speech_timer.start(math.ceil(seconds * 1000))
+        self.update()
         self.kick()
 
     def _say_done(self):
+        self.speech_state = None
+        self.mascot_say_until = 0
         self.update()
-        # 旧的定时器也会回调，只有当前这句真的说完了才接着说下一句
-        if self._say_queue and time.monotonic() >= self.mascot_say_until - 0.05:
-            self.mascot_say(*self._say_queue.pop(0))
+        self.flush_deferred()
 
-    def queue_say(self, text, seconds=3.2):
+    def queue_say(self, text, seconds=3.2, state=None):
         """正在说话就排队，说完再说；队列最多攒 3 句，免得一下开关一堆程序时念个没完"""
         if time.monotonic() < self.mascot_say_until:
             if len(self._say_queue) < 3:
-                self._say_queue.append((text, seconds))
+                self._say_queue.append((text, seconds, state))
+            else:
+                return False
         else:
-            self.mascot_say(text, seconds)
+            self.mascot_say(text, seconds, state)
+        return True
 
-    def announce(self, names, enabled_key, lines_key, fallback):
+    def receive_say(self, text, state):
+        if not self.cfg.get("mascot_local", True) or self.mascot_pixmap_raw() is None:
+            return False
+        if self.fs_since is not None or self.user_hidden or self.fs_hidden:
+            if len(self.deferred) >= 3:
+                return False
+            self.deferred.append((text, state))
+            return True
+        return self.queue_say(text, 4, state)
+
+    def flush_deferred(self):
+        if self.user_hidden or self.fs_hidden or self.fs_since is not None:
+            return
+        if self.focus_pending:
+            self.focus_pending = False
+            self.focus_done()
+        if self._say_queue and time.monotonic() >= self.mascot_say_until:
+            self.mascot_say(*self._say_queue.pop(0))
+        while self.deferred and len(self._say_queue) < 3:
+            text, state = self.deferred.pop(0)
+            self.receive_say(text, state)
+
+    def focus_done(self):
+        text = "25 分钟到了，起来走走，喝口水吧。"
+        if self.fs_since is not None or self.fs_hidden:
+            self.focus_pending = True
+        elif self.user_hidden or self.mascot_pixmap_raw() is None:
+            self.tray_message("专注完成", text)
+        else:
+            self.mascot_say(text, 5, "success")
+
+    def focus_menu(self, menu):
+        clock = self.focus_clock
+        left = math.ceil(clock.remaining())
+        if not left:
+            menu.addAction("开始专注 · 25 分钟", lambda: clock.start())
+        else:
+            countdown = menu.addAction("")
+            countdown.setEnabled(False)
+            def refresh_countdown():
+                seconds = math.ceil(clock.remaining())
+                countdown.setText("专注剩余 %02d:%02d" % divmod(seconds, 60) if seconds else "本轮已结束")
+            refresh_countdown()
+            ticker = QTimer(menu, interval=1000, timeout=refresh_countdown)
+            menu.aboutToShow.connect(ticker.start)
+            menu.aboutToHide.connect(ticker.stop)
+            if clock.paused:
+                menu.addAction("继续专注", clock.resume)
+            else:
+                menu.addAction("暂停专注", clock.pause)
+            menu.addAction("结束本轮", clock.cancel)
+        menu.addSeparator()
+        group = QActionGroup(menu)
+        for name, value in (("若叶睦 · 薄荷绿", "@builtin"), ("若叶睦 · 雾灰", "@sage")):
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(self.cfg.get("mascot_pack") == value)
+            group.addAction(action)
+            action.triggered.connect(lambda checked, v=value: self.set_option("mascot_pack", v))
+        menu.addAction("选择差分包…", self.choose_wardrobe)
+        if self.cfg.get("mascot_pack"):
+            menu.addAction("切回原单图" if self.cfg.get("mascot_image") else "隐藏看板娘",
+                           lambda: self.set_option("mascot_pack", ""))
+        local = menu.addAction("允许本机播报")
+        local.setCheckable(True)
+        local.setChecked(self.cfg.get("mascot_local", True))
+        local.triggered.connect(lambda checked: self.set_option("mascot_local", checked))
+
+    def announce(self, names, enabled_key, lines_key, fallback, state=None):
+        if state is None and self.focus_clock.deadline is not None:
+            return
         """看板娘报一句“打开了 xxx” / “xxx……关掉了。”"""
         if not names or not self.cfg.get(enabled_key, True) or self.mascot_pixmap() is None:
             return
         names = list(dict.fromkeys(names))     # 同一个软件的几个进程只报一次
         shown = "、".join(names[:3]) + ("等 %d 个" % len(names) if len(names) > 3 else "")
         templates = [s for s in self.cfg.get(lines_key) or [] if "{name}" in s] or [fallback]
-        self.queue_say(random.choice(templates).replace("{name}", shown))
+        self.queue_say(random.choice(templates).replace("{name}", shown), state=state)
 
     # ---------- 任务栏 / 桌面图标
 
@@ -3857,6 +3990,16 @@ class Dock(QWidget):
             if mrect is not None and (now < self.mascot_say_until or clip.intersects(mrect.toAlignedRect())):
                 pm = self.mascot_pixmap()
                 p.drawPixmap(mrect, pm, QRectF(pm.rect()))
+                if self.current_mood() == "music" and (not self.wardrobe or "music" not in self.wardrobe.files):
+                    p.save()
+                    r = max(8, min(15, self.mascot_h * .1))
+                    badge = QRectF(mrect.right()-2*r, mrect.top(), 2*r, 2*r)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor("#7857a6"))
+                    p.drawEllipse(badge)
+                    p.setPen(Qt.white)
+                    p.drawText(badge, Qt.AlignCenter, "♫")
+                    p.restore()
                 if now < self.mascot_say_until:
                     # 她个子高、头顶没地方，气泡放在旁边：横着放时在外侧，竖着放时朝屏幕里面
                     if self.vertical:
@@ -4005,6 +4148,18 @@ class Dock(QWidget):
         self.preview_timer.stop()
         self.preview.hide()
         mrect = self.mascot_rect(self.layout()[1])
+        if e.button() == Qt.RightButton and mrect is not None and mrect.contains(e.position()):
+            menu = QMenu(self)
+            menu.setStyleSheet(MENU_QSS)
+            self.focus_menu(menu)
+            self.menu_open = True
+            try:
+                menu.exec(e.globalPosition().toPoint())
+            finally:
+                self.menu_open = False
+                menu.deleteLater()
+                self.kick()
+            return
         if e.button() == Qt.LeftButton and mrect is not None and mrect.contains(e.position()):
             self.mascot_press = e.position()   # 松手时再决定是“点她”还是“拖她换边”
             return
@@ -4561,6 +4716,8 @@ class Dock(QWidget):
 
         mascot = sm.addMenu("看板娘")
         mascot.setStyleSheet(MENU_QSS)
+        self.focus_menu(mascot)
+        mascot.addSeparator()
         sub_option(mascot, "待机呼吸动画", "mascot_breathe")
         sub_option(mascot, "按时间段问候", "mascot_greet")
         sub_option(mascot, "来消息时说一句", "mascot_notify")
@@ -4627,6 +4784,7 @@ class Dock(QWidget):
         self.apply_shell()
 
     def sync_visible(self):
+        self.flush_deferred()
         should_show = not self.user_hidden and not self.fs_hidden
         if should_show and not self.isVisible():
             self.show()
@@ -4654,6 +4812,7 @@ class Dock(QWidget):
             self.fs_since, self.game_reminded = time.monotonic(), 0
         elif not fs and self.fs_since is not None:
             self.fs_since = None
+            self.flush_deferred()
             if self.pending_say:          # 全屏时攒下的提醒，回来再说
                 QTimer.singleShot(800, lambda t=self.pending_say: self.queue_say(t, 4.0))
                 self.pending_say = None
@@ -4677,6 +4836,8 @@ class Dock(QWidget):
         self._shell_paused = True
         self.shell_timer.stop()
         self.preview_warmup.stop()
+        self.speech_timer.stop()
+        self.focus_clock.timer.stop()
         self.avoid_timer.stop()
         self.anim.stop()
         self.hide_timer.stop()
@@ -5519,10 +5680,14 @@ class SkinCenter(QDialog):
         mrow.addWidget(QLabel("看板娘"))
         b_mascot = QPushButton("选择图片…")
         b_mascot.clicked.connect(self.pick_mascot)
-        b_builtin = QPushButton("内置小人")
-        b_builtin.setToolTip("原创 Q 版小人，抱着黄瓜")
-        b_builtin.clicked.connect(self.use_builtin_mascot)
-        b_builtin.setEnabled(os.path.exists(BUILTIN_MASCOT))
+        b_builtin = QPushButton("若叶睦")
+        b_builtin.setToolTip("选择若叶睦的发色与八种表情")
+        colors = QMenu(b_builtin)
+        colors.setStyleSheet(MENU_QSS)
+        colors.addAction("薄荷绿", lambda: self.use_builtin_mascot("@builtin"))
+        colors.addAction("雾灰", lambda: self.use_builtin_mascot("@sage"))
+        b_builtin.setMenu(colors)
+        b_builtin.setEnabled(os.path.exists(BUILTIN_PACK))
         b_lines = QPushButton("编辑台词…")
         b_lines.clicked.connect(self.edit_lines)
         b_remove = QPushButton("移除")
@@ -5631,9 +5796,8 @@ class SkinCenter(QDialog):
         self.dock.set_option("mascot_image", copy_to_skins(f, "mascot"))
         self.dock.poke_mascot()
 
-    def use_builtin_mascot(self):
-        # 复制出来再用：exe 的解压目录每次启动可能不一样
-        self.dock.set_option("mascot_image", copy_to_skins(BUILTIN_MASCOT, "mascot"))
+    def use_builtin_mascot(self, pack):
+        self.dock.set_option("mascot_pack", pack)
         self.dock.poke_mascot()
 
     def edit_lines(self):
@@ -5739,6 +5903,16 @@ def send_to_running(msg):
 
 def main():
     diagnostic = sys.argv[1:] == ["--self-test"]
+    if sys.argv[1:2] == ["--say"]:
+        parser = argparse.ArgumentParser(prog="NanmuDock")
+        parser.add_argument("--say", required=True)
+        parser.add_argument("--state", choices=STATES, default="notify")
+        args = parser.parse_args()
+        from PySide6.QtCore import QCoreApplication
+        client = QCoreApplication([sys.argv[0]])
+        return mascot_ipc.send(args.say, args.state)
+    if not diagnostic and sys.argv[1:] not in ([], ["--restore"]):
+        return 2
     if diagnostic:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
     app = QApplication(sys.argv)
@@ -5747,14 +5921,38 @@ def main():
 
     if diagnostic:
         # 必须先于单实例、托盘及所有配置写入，允许常驻版运行时独立验包。
-        pm = QPixmap(BUILTIN_MASCOT)
-        if pm.isNull() or make_app_icon().isNull() or not HAVE_MEDIA:
+        if make_app_icon().isNull() or not HAVE_MEDIA:
             return 2
         if not parse_hotkey(dict((k, v) for k, _, v in HOTKEY_ACTIONS)["emergency_restore"]):
             return 3
         menu = QMenu()
         menu.addAction(APP_NAME + " " + APP_VERSION)
-        return 0 if not menu.grab().isNull() else 4
+        if menu.grab().isNull():
+            return 4
+        for manifest in PACKS.values():
+            wardrobe = Wardrobe(manifest)
+            if len({wardrobe.sprite(s, 160).cacheKey() for s in STATES}) != len(STATES):
+                return 5
+        # 在随机的独立管道验收打包后的 QtNetwork，不接触实际常驻实例。
+        name = mascot_ipc.channel() + "_test_" + os.urandom(12).hex()
+        received = []
+        probe = mascot_ipc.Announcements(app, lambda text, state: not received.append((text, state)))
+        if not probe.listen(name):
+            return 6
+        client = QLocalSocket()
+        client.connectToServer(name)
+        if not client.waitForConnected(1000):
+            return 7
+        client.write(b'{"text":"restore","state":"success"}\n')
+        client.flush()
+        from PySide6.QtCore import QEventLoop
+        loop = QEventLoop()
+        client.readyRead.connect(loop.quit)
+        QTimer.singleShot(2000, loop.quit)
+        loop.exec()
+        ok = received == [("restore", "success")] and bytes(client.readAll()) == b"OK"
+        probe.close()
+        return 0 if ok else 8
 
     if "--restore" in sys.argv:
         if not send_to_running(b"restore"):
@@ -5772,9 +5970,11 @@ def main():
     # 单实例：已在运行就通知它显示出来
     if send_to_running(b"show"):
         return 0
-    QLocalServer.removeServer(INSTANCE_KEY)
     server = QLocalServer()
-    server.listen(INSTANCE_KEY)
+    server.setSocketOptions(QLocalServer.UserAccessOption)
+    if not server.listen(INSTANCE_KEY):
+        log_error("单实例服务不可用: " + server.errorString())
+        return 1
 
     icon = make_app_icon()
     app.setWindowIcon(icon)
@@ -5787,6 +5987,7 @@ def main():
     cfg, first_run = load_config()
     if first_run:
         cfg["items"] = [{"path": p} for p in default_item_paths()]
+        cfg["mascot_pack"] = "@builtin"
     global _shell_owner
     atexit.register(restore_shell)  # 仅主实例注册，重复启动不能干预正在运行的 Dock
     dock = Dock(cfg, tray_message)
@@ -5795,17 +5996,35 @@ def main():
         dock.save_config()
 
     def on_connection():
-        conn = server.nextPendingConnection()
+        while server.hasPendingConnections():
+            handle_command(server.nextPendingConnection())
 
+    def handle_command(conn):
+        conn.setReadBufferSize(16)
+        deadline = QTimer(conn, singleShot=True, interval=1500, timeout=conn.abort)
         def read():
-            command = bytes(conn.readAll())
+            if not deadline.isActive():
+                return
+            command = bytes(conn.peek(16))
+            if command not in (b"show", b"restore") and any(x.startswith(command) for x in (b"show", b"restore")):
+                return
+            deadline.stop()
+            conn.readAll()
             if command == b"restore":
                 dock.restore_shell_options()
             elif command == b"show":
                 dock.set_user_hidden(False)
+            conn.disconnectFromServer()
+        conn.disconnected.connect(conn.deleteLater)
         conn.readyRead.connect(read)
+        deadline.start()
+        read()
 
     server.newConnection.connect(on_connection)
+    announcements = mascot_ipc.Announcements(app, dock.receive_say, lambda: dock.cfg.get("mascot_local", True))
+    if not announcements.listen(mascot_ipc.channel()):
+        log_error("本机播报服务不可用: " + announcements.errorString())
+    app.aboutToQuit.connect(announcements.close)
 
     tmenu = QMenu()
     tmenu.setStyleSheet(MENU_QSS)
